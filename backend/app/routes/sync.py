@@ -1610,3 +1610,50 @@ def admin_restore_exact_scores(
         "deleted_notifications": deleted_notifs,
         "restored_rooms": ["4XWVZ", "WGJWJ", "QAAV4", "D9DKN"]
     }
+
+
+class CheckAffectedTestsPayload(BaseModel):
+    question_ids: List[str]
+
+
+@router.post("/reports/check-affected-tests")
+def admin_check_affected_tests(
+    payload: CheckAffectedTestsPayload,
+    x_sync_token: Optional[str] = Header(None, alias="X-Sync-Token")
+):
+    """Checks which question_ids appear in any rooms/tests with participants."""
+    if not x_sync_token or x_sync_token != ADMIN_SYNC_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing sync authentication token."
+        )
+
+    conn = get_connection()
+    c = conn.cursor()
+    affected = {}
+    for qid in payload.question_ids:
+        c.execute(
+            "SELECT id, code, mode, is_scheduled, scheduled_test_id, status FROM rooms WHERE question_ids LIKE ?",
+            (f"%{qid}%",)
+        )
+        rms = []
+        for r in c.fetchall():
+            rid = r["id"] if hasattr(r, "keys") else r[0]
+            rcode = r["code"] if hasattr(r, "keys") else r[1]
+            rmode = r["mode"] if hasattr(r, "keys") else r[2]
+            is_sched = r["is_scheduled"] if hasattr(r, "keys") else r[3]
+            st_id = r["scheduled_test_id"] if hasattr(r, "keys") else r[4]
+            c.execute("SELECT COUNT(*) FROM room_participants WHERE room_id = ?", (rid,))
+            cnt_row = c.fetchone()
+            pcnt = (cnt_row[0] if cnt_row else 0)
+            rms.append({
+                "room_id": rid,
+                "code": rcode,
+                "mode": rmode,
+                "is_scheduled": bool(is_sched),
+                "scheduled_test_id": st_id,
+                "participants_count": pcnt,
+            })
+        affected[qid] = rms
+    conn.close()
+    return {"affected": affected}

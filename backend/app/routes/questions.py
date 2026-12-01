@@ -1327,19 +1327,22 @@ def dismiss_reports(question_id: str, admin: bool = Depends(verify_admin_sync)):
     now = datetime.datetime.utcnow().isoformat()
     resolver = "Admin (GUI)"
 
-    # Find pending reports for this question that had provisional Elo restored
+    # Find all pending reports for this question
     c.execute("""
         SELECT id, reporter_id, reporter_username, provisional_elo_refunded, provisional_subject
         FROM question_reports
-        WHERE question_id = ? AND status = 'PENDING' AND provisional_elo_refunded > 0
+        WHERE question_id = ? AND status = 'PENDING'
     """, (question_id,))
-    refunded_reports = [dict(r) for r in c.fetchall()]
+    pending_reports = [dict(r) for r in c.fetchall()]
+    refunded_count = 0
+    notified_users = set()
 
-    for rep in refunded_reports:
+    for rep in pending_reports:
         uid = rep["reporter_id"]
-        val = float(rep["provisional_elo_refunded"] or 0.0)
+        val = float(rep.get("provisional_elo_refunded") or 0.0)
         subj = rep.get("provisional_subject") or "General"
         if uid and uid != "guest" and val > 0:
+            refunded_count += 1
             subj_col = None
             if "chem" in subj.lower():
                 subj_col = "chemistry_elo"
@@ -1370,13 +1373,14 @@ def dismiss_reports(question_id: str, admin: bool = Depends(verify_admin_sync)):
                 ) VALUES (?, ?, ?, 'General', 0, 0, ?, 'REPORT_DISMISSED_REVERSION', ?)
             """, (uid, question_id, subj, -val, now))
 
-            # Dispatch In-App Notification alerting the student of the reversion
+        if uid and uid != "guest" and uid not in notified_users:
+            notified_users.add(uid)
             notif_id = f"notif_{uuid.uuid4().hex[:12]}"
             notif_title = f"⚖️ Report Dismissed: Question #{question_id[:8]}"
+            elo_note = f" The provisional safeguard credit of {val:.1f} Elo has been reverted." if val > 0 else ""
             notif_msg = (
                 f"Your report for Question #{question_id[:8]} was reviewed by moderators and dismissed "
-                f"(the official answer key and problem formulation were verified as correct). "
-                f"The provisional safeguard credit of {val:.1f} Elo has been reverted."
+                f"(the official answer key and problem formulation were verified as correct).{elo_note}"
             )
             details_json = json.dumps({
                 "question_id": question_id,
@@ -1397,8 +1401,9 @@ def dismiss_reports(question_id: str, admin: bool = Depends(verify_admin_sync)):
     conn.close()
     return {
         "success": True,
-        "message": f"Reports for question {question_id} dismissed. {len(refunded_reports)} provisional refunds reverted.",
-        "reverted_count": len(refunded_reports)
+        "message": f"Reports for question {question_id} dismissed. {refunded_count} provisional refunds reverted.",
+        "reverted_count": refunded_count,
+        "notifications_sent": len(notified_users)
     }
 
 
