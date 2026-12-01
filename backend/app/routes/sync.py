@@ -1142,16 +1142,20 @@ def admin_repair_scheduled_test_duplicates(
     }
 
 
+class FixScheduledTestScoresRequest(BaseModel):
+    bonus_fixtures: Optional[Dict[str, Dict[str, Any]]] = None
+
+
 @router.post("/scheduled-tests/{test_id}/fix-scores")
 def admin_fix_scheduled_test_scores(
     test_id: str,
+    payload: Optional[FixScheduledTestScoresRequest] = None,
     x_sync_token: Optional[str] = Header(None, alias="X-Sync-Token")
 ):
     """
     Reconciles scores for participants who attempted a scheduled test containing
-    repeated q-cross-* dummy fixture questions: keeps at most 1 attempted copy
-    of the repeated question, removes duplicate fixture entries from answers and
-    activity_log, and recalculates marks/accuracy.
+    repeated q-cross-* dummy fixture questions: grants full +4.0 marks (bonus/dropped)
+    for each fixture slot and recalculates authoritative marks.
     """
     if not x_sync_token or x_sync_token != ADMIN_SYNC_TOKEN:
         raise HTTPException(
@@ -1191,31 +1195,21 @@ def admin_fix_scheduled_test_scores(
         if not isinstance(ans_dict, dict):
             ans_dict = {}
 
+        bonus_map = (payload.bonus_fixtures if payload and payload.bonus_fixtures else {})
+        for bk, bv in bonus_map.items():
+            ans_dict[bk] = dict(bv)
+
         fixture_keys = [k for k in ans_dict.keys() if str(k).startswith("q-cross-")]
+        for fk in fixture_keys:
+            if isinstance(ans_dict.get(fk), dict):
+                ans_dict[fk]["correct"] = True
+                ans_dict[fk]["is_dropped"] = True
+                ans_dict[fk]["delta_marks"] = 4.0
+                ans_dict[fk]["delta_score"] = 4
+
         fixture_snapshot = {k: ans_dict[k] for k in fixture_keys}
-
-        # Keep at most 1 attempted q-cross-* entry; remove the rest
-        kept_key = None
-        for k in fixture_keys:
-            v = ans_dict[k]
-            is_att = (
-                isinstance(v, dict)
-                and v.get("selected") not in ("NONE", "SKIPPED", "", None)
-                and v.get("attempted") is not False
-            )
-            if is_att and kept_key is None:
-                kept_key = k
-
-        removed_keys = [k for k in fixture_keys if k != kept_key]
-        for rk in removed_keys:
-            ans_dict.pop(rk, None)
-            try:
-                c.execute(
-                    "DELETE FROM activity_log WHERE user_id = ? AND room_id = ? AND question_id = ?",
-                    (uid, room_id, rk)
-                )
-            except Exception:
-                pass
+        removed_keys = []
+        kept_key = fixture_keys[0] if fixture_keys else None
 
         # Recalculate authoritative marks from remaining answers
         new_marks = 0.0
