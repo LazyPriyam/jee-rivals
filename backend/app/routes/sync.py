@@ -801,13 +801,10 @@ def admin_reconcile_room_marks(
         raise HTTPException(status_code=404, detail="Room not found.")
     rm_id = rm["id"]
 
-    from backend.app.routes.rooms import get_room_results
-    results = get_room_results(code=code)
-
-    c.execute("SELECT user_id, marks, score, answers FROM room_participants WHERE room_id = ?", (rm_id,))
+    c.execute("SELECT user_id, marks, score, answers, is_finished, finished_at FROM room_participants WHERE room_id = ?", (rm_id,))
     rows = [dict(r) for r in c.fetchall()]
     conn.close()
-    return {"success": True, "room_code": code, "participants": rows, "results_participants": results.get("participants")}
+    return {"success": True, "room_code": code, "participants": rows}
 
 
 @router.get("/scheduled-tests/{test_id}/audit")
