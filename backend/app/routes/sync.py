@@ -908,6 +908,94 @@ def admin_audit_scheduled_test(
     }
 
 
+@router.get("/scheduled-tests/{test_id}/inspect-questions")
+def admin_inspect_scheduled_test_questions(
+    test_id: str,
+    x_sync_token: Optional[str] = Header(None, alias="X-Sync-Token")
+):
+    """
+    Admin-only inspection endpoint returning full question details for a scheduled test,
+    even while the test is sealed before its deadline. Strictly protected by X-Sync-Token.
+    """
+    if not x_sync_token or x_sync_token != ADMIN_SYNC_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing sync authentication token."
+        )
+
+    conn = get_connection()
+    c = conn.cursor()
+    c.execute(
+        "SELECT id, title, room_id, subjects, chapters, total_questions, scheduled_start_time, deadline_time "
+        "FROM scheduled_tests WHERE id = ?",
+        (test_id,)
+    )
+    st = c.fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Scheduled test not found.")
+
+    st_dict = dict(st)
+    c.execute("SELECT question_ids FROM rooms WHERE id = ?", (st_dict["room_id"],))
+    rm = c.fetchone()
+    if not rm or not rm["question_ids"]:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Room question_ids not found.")
+
+    q_ids = json.loads(rm["question_ids"]) if isinstance(rm["question_ids"], str) else rm["question_ids"]
+    placeholders = ",".join("?" for _ in q_ids)
+    c.execute(f"SELECT * FROM questions WHERE id IN ({placeholders})", tuple(q_ids))
+    q_map = {r["id"]: dict(r) for r in c.fetchall()}
+    conn.close()
+
+    def _safe_json(val, default):
+        if val is None:
+            return default
+        if isinstance(val, (list, dict)):
+            return val
+        try:
+            return json.loads(val)
+        except Exception:
+            return default
+
+    items = []
+    for idx, qid in enumerate(q_ids, 1):
+        q = q_map.get(qid)
+        if not q:
+            items.append({"index": idx, "id": qid, "missing_from_db": True})
+            continue
+        items.append({
+            "index": idx,
+            "id": qid,
+            "subject": q.get("subject"),
+            "chapter": q.get("chapter"),
+            "linked_chapters": _safe_json(q.get("linked_chapters"), []),
+            "question_type": q.get("question_type"),
+            "difficulty_tier": q.get("difficulty_tier"),
+            "target_exam": q.get("target_exam"),
+            "source_book": q.get("source_book"),
+            "source_page": q.get("source_page"),
+            "source_qnum": q.get("source_qnum"),
+            "text": q.get("text") or "",
+            "options": _safe_json(q.get("options"), []),
+            "correct_answer": q.get("correct_answer"),
+            "has_diagram": bool(q.get("has_diagram")),
+            "diagram_urls": _safe_json(q.get("diagram_urls"), []),
+            "validation_status": q.get("validation_status"),
+        })
+
+    return {
+        "test_id": st_dict["id"],
+        "title": st_dict["title"],
+        "subjects": _safe_json(st_dict.get("subjects"), []),
+        "chapters": _safe_json(st_dict.get("chapters"), []),
+        "scheduled_start_time": st_dict.get("scheduled_start_time"),
+        "deadline_time": st_dict.get("deadline_time"),
+        "total_questions": len(q_ids),
+        "questions": items,
+    }
+
+
 @router.post("/reports/revert-batch")
 def admin_revert_approved_reports(
     since_iso: str = "2026-11-28T07:20:00",
