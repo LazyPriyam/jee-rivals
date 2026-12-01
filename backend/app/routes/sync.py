@@ -1142,6 +1142,129 @@ def admin_repair_scheduled_test_duplicates(
     }
 
 
+@router.post("/scheduled-tests/{test_id}/fix-scores")
+def admin_fix_scheduled_test_scores(
+    test_id: str,
+    x_sync_token: Optional[str] = Header(None, alias="X-Sync-Token")
+):
+    """
+    Reconciles scores for participants who attempted a scheduled test containing
+    repeated q-cross-* dummy fixture questions: keeps at most 1 attempted copy
+    of the repeated question, removes duplicate fixture entries from answers and
+    activity_log, and recalculates marks/accuracy.
+    """
+    if not x_sync_token or x_sync_token != ADMIN_SYNC_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing sync authentication token."
+        )
+
+    conn = get_connection()
+    c = conn.cursor()
+
+    c.execute("SELECT id, room_id, exam_type FROM scheduled_tests WHERE id = ?", (test_id,))
+    st = c.fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Scheduled test not found.")
+
+    room_id = st["room_id"] if hasattr(st, "keys") else st[1]
+    exam_type = (st["exam_type"] if hasattr(st, "keys") else st[2]) or "MAIN"
+    neg_mark = -1.0 if exam_type == "MAIN" else -2.0
+
+    c.execute(
+        "SELECT user_id, marks, score, answers, is_finished FROM room_participants WHERE room_id = ?",
+        (room_id,)
+    )
+    rows = c.fetchall()
+
+    results = []
+    for r in rows:
+        uid = r["user_id"] if hasattr(r, "keys") else r[0]
+        old_marks = float((r["marks"] if hasattr(r, "keys") else r[1]) or 0.0)
+        raw_ans = r["answers"] if hasattr(r, "keys") else r[3]
+        try:
+            ans_dict = json.loads(raw_ans) if isinstance(raw_ans, str) else (raw_ans or {})
+        except Exception:
+            ans_dict = {}
+
+        if not isinstance(ans_dict, dict):
+            ans_dict = {}
+
+        fixture_keys = [k for k in ans_dict.keys() if str(k).startswith("q-cross-")]
+        fixture_snapshot = {k: ans_dict[k] for k in fixture_keys}
+
+        # Keep at most 1 attempted q-cross-* entry; remove the rest
+        kept_key = None
+        for k in fixture_keys:
+            v = ans_dict[k]
+            is_att = (
+                isinstance(v, dict)
+                and v.get("selected") not in ("NONE", "SKIPPED", "", None)
+                and v.get("attempted") is not False
+            )
+            if is_att and kept_key is None:
+                kept_key = k
+
+        removed_keys = [k for k in fixture_keys if k != kept_key]
+        for rk in removed_keys:
+            ans_dict.pop(rk, None)
+            try:
+                c.execute(
+                    "DELETE FROM activity_log WHERE user_id = ? AND room_id = ? AND question_id = ?",
+                    (uid, room_id, rk)
+                )
+            except Exception:
+                pass
+
+        # Recalculate authoritative marks from remaining answers
+        new_marks = 0.0
+        attempted_cnt = 0
+        correct_cnt = 0
+        for k, v in ans_dict.items():
+            if str(k).startswith("__") or not isinstance(v, dict):
+                continue
+            sel = v.get("selected")
+            is_att = sel not in ("NONE", "SKIPPED", "", None) and v.get("attempted") is not False
+            if is_att:
+                attempted_cnt += 1
+            is_corr = bool(v.get("correct") or v.get("is_correct") or v.get("is_dropped"))
+            if is_att and is_corr:
+                correct_cnt += 1
+
+            d_m = v.get("delta_marks")
+            if d_m is not None:
+                val = float(d_m)
+                if val > 4.0:
+                    val = 4.0
+                new_marks += val
+            elif is_corr:
+                new_marks += 4.0
+            elif is_att:
+                new_marks += neg_mark
+
+        if removed_keys or abs(new_marks - old_marks) > 0.01:
+            c.execute(
+                "UPDATE room_participants SET marks = ?, answers = ? WHERE room_id = ? AND user_id = ?",
+                (new_marks, json.dumps(ans_dict), room_id, uid)
+            )
+
+        results.append({
+            "user_id": uid,
+            "old_marks": old_marks,
+            "new_marks": new_marks,
+            "attempted_count": attempted_cnt,
+            "correct_count": correct_cnt,
+            "kept_fixture": kept_key,
+            "removed_fixtures": removed_keys,
+            "fixture_answers": fixture_snapshot,
+        })
+
+    conn.commit()
+    conn.close()
+    return {"success": True, "test_id": test_id, "room_id": room_id, "participants": results}
+
+
 @router.post("/reports/revert-batch")
 def admin_revert_approved_reports(
     since_iso: str = "2026-11-28T07:20:00",
