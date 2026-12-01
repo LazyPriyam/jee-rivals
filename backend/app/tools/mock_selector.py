@@ -102,10 +102,27 @@ def is_exam_match(q_target_exam: Optional[str], exam_filter: str) -> bool:
     return True
 
 
+def _dedup_key(q: dict) -> str:
+    """Computes a normalized content key to prevent duplicate questions with different IDs."""
+    txt = " ".join(str(q.get("text") or "").lower().split())
+    if len(txt) >= 80 and "match the following" not in txt and "column-i" not in txt:
+        return txt[:200]
+    opts_raw = q.get("options") or ""
+    if not isinstance(opts_raw, str):
+        opts_raw = json.dumps(opts_raw, sort_keys=True)
+    diag_raw = q.get("diagram_urls") or ""
+    if not isinstance(diag_raw, str):
+        diag_raw = json.dumps(diag_raw, sort_keys=True)
+    return f"{txt}|{opts_raw}|{diag_raw}"
+
+
 def _get_verified_pool(all_qs: List[dict]) -> List[dict]:
     """Filters and heals candidate pool using fast in-memory verification."""
     verified = []
     for q in all_qs:
+        qid = str(q.get("id") or "")
+        if qid.startswith(("q-cross-", "test-")):
+            continue
         # Quarantine: Subjective questions are strictly reserved for Daily Assignments
         if str(q.get("question_type") or "").strip().upper() == "SUBJECTIVE":
             continue
@@ -347,6 +364,7 @@ def _pick_from_chapters_weighted(
     tier_counts: Optional[Dict[str, int]] = None,
     tier_targets: Optional[Dict[str, int]] = None,
     is_authentic_mock: bool = True,
+    seen_text_keys: Optional[Set[str]] = None,
 ) -> List[dict]:
     """
     Selects up to `quota` questions from `candidates`, guided by `ch_quotas` and `weights_map`.
@@ -500,8 +518,16 @@ def _pick_from_chapters_weighted(
         shuffled.sort(key=_sort_key)
         return shuffled
 
+    if seen_text_keys is None:
+        seen_text_keys = set()
+
     def _try_add_question(q: dict, max_total: int, enforce_tier_cap: bool = False) -> int:
         if q["id"] in seen_ids:
+            return 0
+        if str(q["id"]).startswith(("q-cross-", "test-")):
+            return 0
+        dkey = _dedup_key(q)
+        if dkey and dkey in seen_text_keys:
             return 0
         qt, _ = _get_q_tier_and_dist(q)
         if enforce_tier_cap and tier_targets and tier_counts and is_authentic_mock:
@@ -512,7 +538,12 @@ def _pick_from_chapters_weighted(
         if pid and pid in passage_groups:
             if pid in seen_passages:
                 return 0
-            siblings = [s for s in passage_groups[pid] if s["id"] not in seen_ids]
+            siblings = [
+                s for s in passage_groups[pid]
+                if s["id"] not in seen_ids
+                and not str(s["id"]).startswith(("q-cross-", "test-"))
+                and (_dedup_key(s) not in seen_text_keys)
+            ]
             if not siblings:
                 return 0
             if len(picked) + len(siblings) > max_total and len(siblings) > 1:
@@ -525,6 +556,9 @@ def _pick_from_chapters_weighted(
             seen_passages.add(pid)
             for s in siblings:
                 seen_ids.add(s["id"])
+                sk = _dedup_key(s)
+                if sk:
+                    seen_text_keys.add(sk)
                 picked.append(s)
                 if tier_counts is not None:
                     st, _ = _get_q_tier_and_dist(s)
@@ -534,6 +568,8 @@ def _pick_from_chapters_weighted(
             if len(picked) + 1 > max_total:
                 return 0
             seen_ids.add(q["id"])
+            if dkey:
+                seen_text_keys.add(dkey)
             picked.append(q)
             if tier_counts is not None:
                 tier_counts[qt] = tier_counts.get(qt, 0) + 1
@@ -925,6 +961,8 @@ def select_mock_and_room_questions(
     allowed_linked_set = build_selected_chapters_set(allowed_linked_chapters)
 
     for q in all_cached:
+        if str(q.get("id") or "").startswith(("q-cross-", "test-")):
+            continue
         if str(q.get("question_type") or "").strip().upper() == "SUBJECTIVE":
             continue
         q_subj = _normalize_subject(q.get("subject"))
@@ -940,6 +978,7 @@ def select_mock_and_room_questions(
     passage_groups = _build_passage_groups(all_cached)
     seen_ids: Set[str] = set()
     seen_passages: Set[str] = set()
+    seen_text_keys: Set[str] = set()
     final_questions: List[dict] = []
 
     # Proportional multi-subject tier targets (40% Easy, 45% Medium, 15% Hard for Main)
@@ -1111,6 +1150,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=nvq_tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
             else:
                 picked_nvq = []
@@ -1136,6 +1176,7 @@ def select_mock_and_room_questions(
                 tier_counts=tier_counts,
                 tier_targets=tier_targets,
                 is_authentic_mock=is_authentic_mock,
+                seen_text_keys=seen_text_keys,
             )
 
             subj_selected.extend(picked_scq)
@@ -1161,6 +1202,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(extra)
 
@@ -1200,6 +1242,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_custom)
             else:
@@ -1231,6 +1274,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_comp)
 
@@ -1251,6 +1295,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_multi)
 
@@ -1271,6 +1316,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_mat)
 
@@ -1294,6 +1340,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_num)
 
@@ -1318,6 +1365,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_adv_rem)
 
@@ -1340,6 +1388,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_scq_adv)
 
@@ -1361,6 +1410,7 @@ def select_mock_and_room_questions(
                     tier_counts=tier_counts,
                     tier_targets=tier_targets,
                     is_authentic_mock=is_authentic_mock,
+                    seen_text_keys=seen_text_keys,
                 )
                 subj_selected.extend(picked_fb)
 

@@ -996,6 +996,155 @@ def admin_inspect_scheduled_test_questions(
     }
 
 
+@router.post("/scheduled-tests/{test_id}/repair-duplicates")
+def admin_repair_scheduled_test_duplicates(
+    test_id: str,
+    x_sync_token: Optional[str] = Header(None, alias="X-Sync-Token")
+):
+    """
+    Repairs a scheduled test by replacing any synthetic test-fixture IDs (q-cross-*, test-*)
+    or duplicate-text questions with fresh, distinct validated questions from the same
+    subject/chapter/type, and cleans/quarantines all q-cross-* test-fixture rows in DB.
+    """
+    if not x_sync_token or x_sync_token != ADMIN_SYNC_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing sync authentication token."
+        )
+
+    from backend.app.tools.mock_selector import _dedup_key, is_exam_match
+    from backend.app.tools.question_cache import invalidate_question_cache
+
+    conn = get_connection()
+    c = conn.cursor()
+
+    c.execute(
+        "SELECT id, title, room_id, exam_type, question_ids FROM scheduled_tests WHERE id = ?",
+        (test_id,)
+    )
+    st = c.fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Scheduled test not found.")
+
+    st_dict = dict(st)
+    room_id = st_dict["room_id"]
+    exam_type = st_dict.get("exam_type") or "MAIN"
+
+    c.execute("SELECT question_ids FROM rooms WHERE id = ?", (room_id,))
+    rm = c.fetchone()
+    raw_qids = (rm["question_ids"] if rm and rm["question_ids"] else st_dict["question_ids"])
+    q_ids = json.loads(raw_qids) if isinstance(raw_qids, str) else list(raw_qids)
+
+    # Fetch current questions in test
+    placeholders = ",".join("?" for _ in q_ids)
+    c.execute(f"SELECT * FROM questions WHERE id IN ({placeholders})", tuple(q_ids))
+    q_map = {r["id"]: dict(r) for r in c.fetchall()}
+
+    # Identify bad slots (test-fixture IDs, duplicate IDs, or duplicate normalized prompt text)
+    seen_ids = set()
+    seen_keys = set()
+    bad_indices = []
+    for idx, qid in enumerate(q_ids):
+        q = q_map.get(qid)
+        is_fixture = str(qid).startswith(("q-cross-", "test-"))
+        dkey = _dedup_key(q) if q else ""
+        if not q or is_fixture or qid in seen_ids or (dkey and dkey in seen_keys):
+            bad_indices.append(idx)
+        else:
+            seen_ids.add(qid)
+            if dkey:
+                seen_keys.add(dkey)
+
+    # Load all validated candidates for replacement
+    c.execute("""
+        SELECT * FROM questions
+        WHERE validation_status = 'VALIDATED'
+          AND text IS NOT NULL AND text != ''
+          AND id NOT LIKE 'q-cross-%'
+          AND id NOT LIKE 'test-%'
+    """)
+    all_cands = [dict(r) for r in c.fetchall()]
+
+    replacements = []
+    for idx in bad_indices:
+        orig_q = q_map.get(q_ids[idx]) or {}
+        target_subj = orig_q.get("subject") or "Physics"
+        target_chap = orig_q.get("chapter") or "Rotational Dynamics"
+        target_qtype = (orig_q.get("question_type") or "SINGLE_CHOICE").upper()
+        target_tier = (orig_q.get("difficulty_tier") or "MEDIUM").upper()
+
+        # Prefer exact match on chapter, question_type, difficulty_tier, and exam_type
+        chosen = None
+        for require_tier in (True, False):
+            for cand in all_cands:
+                cid = cand["id"]
+                if cid in seen_ids:
+                    continue
+                if (cand.get("subject") or "").lower() != target_subj.lower():
+                    continue
+                if (cand.get("chapter") or "").lower() != target_chap.lower():
+                    continue
+                if (cand.get("question_type") or "").upper() != target_qtype:
+                    continue
+                if not is_exam_match(cand.get("target_exam"), exam_type):
+                    continue
+                if require_tier and (cand.get("difficulty_tier") or "").upper() != target_tier:
+                    continue
+                if cand.get("has_diagram") and (not cand.get("diagram_urls") or cand.get("diagram_urls") == "[]"):
+                    continue
+                ckey = _dedup_key(cand)
+                if ckey and ckey in seen_keys:
+                    continue
+                chosen = cand
+                break
+            if chosen:
+                break
+
+        if chosen:
+            old_id = q_ids[idx]
+            q_ids[idx] = chosen["id"]
+            seen_ids.add(chosen["id"])
+            ckey = _dedup_key(chosen)
+            if ckey:
+                seen_keys.add(ckey)
+            replacements.append({"index": idx + 1, "old_id": old_id, "new_id": chosen["id"], "chapter": target_chap})
+
+    # Update both scheduled_tests and rooms
+    new_qids_json = json.dumps(q_ids)
+    c.execute("UPDATE scheduled_tests SET question_ids = ? WHERE id = ?", (new_qids_json, test_id))
+    c.execute("UPDATE rooms SET question_ids = ? WHERE id = ?", (new_qids_json, room_id))
+
+    # Clean up all q-cross-* test-fixture rows:
+    # Quarantine any referenced in activity_log so historical test analysis stays intact; delete the rest.
+    c.execute("SELECT id FROM questions WHERE id LIKE 'q-cross-%'")
+    fixture_ids = [r[0] for r in c.fetchall()]
+    quarantined_fixtures = 0
+    deleted_fixtures = 0
+    for fid in fixture_ids:
+        c.execute("SELECT 1 FROM activity_log WHERE question_id = ? LIMIT 1", (fid,))
+        has_act = c.fetchone() is not None
+        if has_act:
+            c.execute("UPDATE questions SET validation_status = 'QUARANTINED' WHERE id = ?", (fid,))
+            quarantined_fixtures += 1
+        else:
+            c.execute("DELETE FROM questions WHERE id = ?", (fid,))
+            deleted_fixtures += 1
+
+    conn.commit()
+    conn.close()
+    invalidate_question_cache()
+
+    return {
+        "success": True,
+        "test_id": test_id,
+        "replaced_count": len(replacements),
+        "replacements": replacements,
+        "quarantined_fixtures": quarantined_fixtures,
+        "deleted_fixtures": deleted_fixtures,
+    }
+
+
 @router.post("/reports/revert-batch")
 def admin_revert_approved_reports(
     since_iso: str = "2026-11-28T07:20:00",
