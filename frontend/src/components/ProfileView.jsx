@@ -1775,7 +1775,7 @@ export default function ProfileView({
                 )}
 
                 {/* Considered Mock Tests Section */}
-                {mainDossier?.considered_mocks && mainDossier.considered_mocks.length > 0 && (
+                {isOwnProfile && mainDossier?.considered_mocks && mainDossier.considered_mocks.length > 0 && (
                   <div className="bg-[#111520] border border-orange-500/25 rounded-2xl p-5 space-y-3.5">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
@@ -2174,7 +2174,7 @@ export default function ProfileView({
                 )}
 
                 {/* Considered Advanced Mock Tests Section */}
-                {advDossier?.considered_mocks && advDossier.considered_mocks.length > 0 && (
+                {isOwnProfile && advDossier?.considered_mocks && advDossier.considered_mocks.length > 0 && (
                   <div className="bg-[#111520] border border-purple-500/20 rounded-2xl p-5 space-y-3.5">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
