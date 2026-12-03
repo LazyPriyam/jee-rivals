@@ -1838,7 +1838,7 @@ export default function ProfileView({
                                 {m.norm_pct}% score
                               </span>
                             </div>
-                            {onSelectTest && (
+                            {isOwnProfile && onSelectTest && (
                               <button
                                 type="button"
                                 onMouseEnter={() => api.rooms.results(m.code).catch(() => {})}
@@ -2240,7 +2240,7 @@ export default function ProfileView({
                                 {m.norm_pct}% score
                               </span>
                             </div>
-                            {onSelectTest && (
+                            {isOwnProfile && onSelectTest && (
                               <button
                                 type="button"
                                 onMouseEnter={() => api.rooms.results(m.code).catch(() => {})}
