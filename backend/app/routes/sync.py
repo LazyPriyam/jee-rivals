@@ -1045,8 +1045,9 @@ def admin_repair_scheduled_test_duplicates(
     for idx, qid in enumerate(q_ids):
         q = q_map.get(qid)
         is_fixture = str(qid).startswith(("q-cross-", "test-"))
+        is_unvalidated = bool(q and str(q.get("validation_status") or "").upper() != "VALIDATED")
         dkey = _dedup_key(q) if q else ""
-        if not q or is_fixture or qid in seen_ids or (dkey and dkey in seen_keys):
+        if not q or is_fixture or is_unvalidated or qid in seen_ids or (dkey and dkey in seen_keys):
             bad_indices.append(idx)
         else:
             seen_ids.add(qid)
