@@ -789,6 +789,12 @@ export const api = {
       }),
     getHistory: (limit = 20) => request(`/api/assignments/history?limit=${limit}`),
     getInsights: () => request('/api/assignments/insights'),
+    getIntelligence: () => request('/api/assignments/intelligence'),
+    updateLectureStatus: (chapter, status) =>
+      request('/api/assignments/lecture-status', {
+        method: 'PUT',
+        body: JSON.stringify({ chapter, status }),
+      }),
     getById: (id) => request(`/api/assignments/${id}`),
     submitReflection: (assignmentId, questionId, reflectionData) =>
       request(`/api/assignments/${assignmentId}/reflect/${questionId}`, {

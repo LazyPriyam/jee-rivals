@@ -94,6 +94,8 @@ export default function DailyAssignmentsView({ user, isActive, onNavigateSkills 
   const [showInsights, setShowInsights] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [insightsData, setInsightsData] = useState(null);
+  const [intelligenceData, setIntelligenceData] = useState(null);
+  const [lectureSavingChapter, setLectureSavingChapter] = useState(null);
   const [historyData, setHistoryData] = useState([]);
   const [globalStats, setGlobalStats] = useState(null);
   const [historyFilter, setHistoryFilter] = useState('ALL'); // 'ALL', 'IN_PROGRESS', 'COMPLETED', 'ARCHIVED'
@@ -540,12 +542,33 @@ export default function DailyAssignmentsView({ user, isActive, onNavigateSkills 
     try {
       sound.click();
       setShowInsights(true);
-      const res = await api.assignments.getInsights();
+      const [res, intelRes] = await Promise.all([
+        api.assignments.getInsights().catch(() => null),
+        api.assignments.getIntelligence().catch(() => null),
+      ]);
       if (res && res.insights) {
         setInsightsData(res.insights);
       }
+      if (intelRes && intelRes.success) {
+        setIntelligenceData(intelRes);
+      }
     } catch (err) {
       console.error('Failed to fetch insights:', err);
+    }
+  };
+
+  const handleUpdateLectureStatus = async (chapter, newStatus) => {
+    try {
+      setLectureSavingChapter(chapter);
+      await api.assignments.updateLectureStatus(chapter, newStatus);
+      const intelRes = await api.assignments.getIntelligence().catch(() => null);
+      if (intelRes && intelRes.success) {
+        setIntelligenceData(intelRes);
+      }
+    } catch (err) {
+      console.error('Failed to update lecture status:', err);
+    } finally {
+      setLectureSavingChapter(null);
     }
   };
 
@@ -1641,6 +1664,91 @@ export default function DailyAssignmentsView({ user, isActive, onNavigateSkills 
                     </p>
                   )}
                 </div>
+
+                {/* Intelligence: Strengths, Weaknesses, Top Struggles & Lecture Status */}
+                {intelligenceData && (
+                  <div className="space-y-4 pt-3 border-t border-white/10">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20">
+                        <h4 className="text-[11px] font-black uppercase tracking-wider text-emerald-300 mb-2">
+                          Strengths ({intelligenceData.strengths?.length || 0})
+                        </h4>
+                        <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                          {(intelligenceData.strengths || []).slice(0, 6).map((s) => (
+                            <div key={s.chapter} className="flex items-center justify-between text-xs">
+                              <span className="text-slate-200 truncate pr-2">{s.chapter}</span>
+                              <span className="font-mono text-emerald-300 font-bold shrink-0">{s.strength_score}%</span>
+                            </div>
+                          ))}
+                          {(!intelligenceData.strengths || intelligenceData.strengths.length === 0) && (
+                            <p className="text-[11px] text-slate-400 italic">Solve more chapters to calibrate strengths.</p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20">
+                        <h4 className="text-[11px] font-black uppercase tracking-wider text-rose-300 mb-2">
+                          Weaknesses ({intelligenceData.weaknesses?.length || 0})
+                        </h4>
+                        <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                          {(intelligenceData.weaknesses || []).slice(0, 6).map((w) => (
+                            <div key={w.chapter} className="flex items-center justify-between text-xs">
+                              <span className="text-slate-200 truncate pr-2">{w.chapter}</span>
+                              <span className="font-mono text-rose-300 font-bold shrink-0">{w.strength_score}%</span>
+                            </div>
+                          ))}
+                          {(!intelligenceData.weaknesses || intelligenceData.weaknesses.length === 0) && (
+                            <p className="text-[11px] text-slate-400 italic">No weak chapters flagged right now.</p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {intelligenceData.top_struggles?.length > 0 && (
+                      <div>
+                        <h4 className="text-xs font-black uppercase tracking-wider text-slate-400 mb-2">
+                          Top Struggles (By Question Type & Time Burn)
+                        </h4>
+                        <div className="space-y-1.5">
+                          {intelligenceData.top_struggles.slice(0, 5).map((st, idx) => (
+                            <div key={idx} className="p-2.5 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between text-xs">
+                              <div>
+                                <span className="font-bold text-white">{st.chapter}</span>
+                                <span className="text-[10px] text-amber-300 ml-2 font-mono">{st.question_type}</span>
+                              </div>
+                              <span className="text-[11px] font-mono text-rose-300">{st.accuracy}% acc ({st.attempts} att)</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {intelligenceData.chapter_stats?.length > 0 && (
+                      <div>
+                        <h4 className="text-xs font-black uppercase tracking-wider text-slate-400 mb-2">
+                          Lecture Status (Ongoing: {intelligenceData.ongoing_chapters?.length || 0} • Finished: {intelligenceData.finished_chapters?.length || 0})
+                        </h4>
+                        <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                          {intelligenceData.chapter_stats.map((cs) => (
+                            <div key={cs.chapter} className="p-2 rounded-lg bg-white/5 border border-white/10 flex items-center justify-between gap-2 text-xs">
+                              <span className="text-slate-200 truncate">{cs.chapter}</span>
+                              <select
+                                value={cs.lecture_status || 'NOT_STARTED'}
+                                disabled={lectureSavingChapter === cs.chapter}
+                                onChange={(e) => handleUpdateLectureStatus(cs.chapter, e.target.value)}
+                                className="bg-[#0f131d] border border-white/15 rounded-md px-2 py-1 text-[11px] text-slate-200 font-mono"
+                              >
+                                <option value="NOT_STARTED">Not Started</option>
+                                <option value="ONGOING">Ongoing</option>
+                                <option value="FINISHED">Finished</option>
+                              </select>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
               <div className="text-center py-8">

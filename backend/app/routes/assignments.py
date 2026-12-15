@@ -13,6 +13,10 @@ from backend.app.auth import get_current_user
 from backend.app.database import get_connection
 from backend.app.tools.assignment_engine import (
     generate_daily_assignment,
+    generate_intelligent_dpp,
+    analyze_aspirant_profile,
+    get_chapter_lecture_status,
+    set_chapter_lecture_status,
     get_active_or_latest_assignment,
     get_assignment_by_id,
     submit_question_reflection,
@@ -60,6 +64,11 @@ class ReflectionSubmissionRequest(BaseModel):
     time_spent_seconds: Optional[int] = 0
 
 
+class LectureStatusRequest(BaseModel):
+    chapter: str
+    status: str  # 'NOT_STARTED' | 'ONGOING' | 'FINISHED'
+
+
 @router.get("/active")
 def get_active_assignment_route(user: dict = Depends(verify_lazypriyam)):
     """Fetches the active in-progress assignment or latest assignment for LazyPriyam."""
@@ -78,17 +87,43 @@ def generate_assignment_route(
     req: GenerateAssignmentRequest,
     user: dict = Depends(verify_lazypriyam)
 ):
-    """Generates a new Daily Elite Capsule or Weekend Titan Sheet from learnt chapters."""
+    """Generates a new Intelligent DPP based on strengths, weaknesses, struggles, and lecture status."""
     conn = get_connection()
     try:
-        result = generate_daily_assignment(
+        result = generate_intelligent_dpp(
             conn=conn,
-            user=user,
+            user_id=user["id"],
             batch_type=req.batch_type or "DAILY",
             force_new=bool(req.force_new),
-            learnt_chapters_override=req.learnt_chapters
         )
         return result
+    finally:
+        conn.close()
+
+
+@router.get("/intelligence")
+def get_intelligence_route(user: dict = Depends(verify_lazypriyam)):
+    """Returns strengths, weaknesses, top struggles, and lecture status map."""
+    conn = get_connection()
+    try:
+        profile = analyze_aspirant_profile(conn, user["id"])
+        return {"success": True, **profile}
+    finally:
+        conn.close()
+
+
+@router.put("/lecture-status")
+def update_lecture_status_route(
+    req: LectureStatusRequest,
+    user: dict = Depends(verify_lazypriyam)
+):
+    """Updates a chapter's lecture status (NOT_STARTED, ONGOING, FINISHED)."""
+    conn = get_connection()
+    try:
+        status_map = set_chapter_lecture_status(conn, user["id"], req.chapter, req.status)
+        return {"success": True, "lecture_status_map": status_map}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     finally:
         conn.close()
 

@@ -915,3 +915,427 @@ def get_assignment_insights(conn: sqlite3.Connection, user_id: str) -> Dict[str,
         "self_rating_counts": self_rating_counts,
         "vulnerable_chapters": sorted_traps[:6],
     }
+
+
+# ==============================================================================
+# INTELLIGENT ASPIRANT ANALYZER, LECTURE TRACKER & DPP COMPOSER
+# ==============================================================================
+
+VALID_LECTURE_STATUSES = {"NOT_STARTED", "ONGOING", "FINISHED"}
+
+
+def _ensure_lecture_status_column(conn: sqlite3.Connection):
+    """Self-heals users.chapter_lecture_status column if missing."""
+    try:
+        c = conn.cursor()
+        c.execute("PRAGMA table_info(users)")
+        cols = {r[1] if isinstance(r, (list, tuple)) else r["name"] for r in c.fetchall()}
+        if "chapter_lecture_status" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN chapter_lecture_status TEXT DEFAULT '{}'")
+            conn.commit()
+    except Exception:
+        pass
+
+
+def get_chapter_lecture_status(conn: sqlite3.Connection, user_id: str) -> Dict[str, str]:
+    """
+    Returns {canonical_chapter: 'NOT_STARTED' | 'ONGOING' | 'FINISHED'}.
+    Auto-seeds any chapter in users.learnt_chapters as 'FINISHED' if not explicitly set.
+    """
+    _ensure_lecture_status_column(conn)
+    c = conn.cursor()
+    c.execute("SELECT learnt_chapters, chapter_lecture_status FROM users WHERE id = ?", (user_id,))
+    row = c.fetchone()
+    if not row:
+        return {}
+
+    raw_learnt = row[0] if isinstance(row, (list, tuple)) else row["learnt_chapters"]
+    raw_status = row[1] if isinstance(row, (list, tuple)) else row["chapter_lecture_status"]
+
+    try:
+        learnt_list = json.loads(raw_learnt) if isinstance(raw_learnt, str) and raw_learnt.strip() else (raw_learnt or [])
+    except Exception:
+        learnt_list = []
+
+    try:
+        status_map = json.loads(raw_status) if isinstance(raw_status, str) and raw_status.strip() else (raw_status or {})
+    except Exception:
+        status_map = {}
+
+    if not isinstance(status_map, dict):
+        status_map = {}
+
+    for ch in learnt_list:
+        nc = normalize_chapter_name(str(ch))
+        if nc and nc not in status_map:
+            status_map[nc] = "FINISHED"
+
+    return {k: v for k, v in status_map.items() if v in VALID_LECTURE_STATUSES}
+
+
+def set_chapter_lecture_status(
+    conn: sqlite3.Connection,
+    user_id: str,
+    chapter: str,
+    status: str,
+) -> Dict[str, str]:
+    """Updates lecture status for a chapter and keeps learnt_chapters in sync."""
+    norm_status = str(status or "").strip().upper()
+    if norm_status not in VALID_LECTURE_STATUSES:
+        raise ValueError(f"Invalid lecture status '{status}'. Must be one of {sorted(VALID_LECTURE_STATUSES)}.")
+
+    _ensure_lecture_status_column(conn)
+    nc = normalize_chapter_name(chapter) or chapter.strip()
+    status_map = get_chapter_lecture_status(conn, user_id)
+
+    if norm_status == "NOT_STARTED":
+        status_map.pop(nc, None)
+    else:
+        status_map[nc] = norm_status
+
+    c = conn.cursor()
+    c.execute("SELECT learnt_chapters FROM users WHERE id = ?", (user_id,))
+    row = c.fetchone()
+    raw_learnt = (row[0] if isinstance(row, (list, tuple)) else row["learnt_chapters"]) if row else "[]"
+    try:
+        learnt_list = json.loads(raw_learnt) if isinstance(raw_learnt, str) and raw_learnt.strip() else (raw_learnt or [])
+    except Exception:
+        learnt_list = []
+
+    learnt_set = {normalize_chapter_name(str(x)) for x in learnt_list if x}
+    if norm_status == "FINISHED":
+        learnt_set.add(nc)
+    elif norm_status == "NOT_STARTED":
+        learnt_set.discard(nc)
+
+    c.execute(
+        "UPDATE users SET chapter_lecture_status = ?, learnt_chapters = ? WHERE id = ?",
+        (json.dumps(status_map), json.dumps(sorted(learnt_set)), user_id),
+    )
+    conn.commit()
+    return status_map
+
+
+def analyze_aspirant_profile(conn: sqlite3.Connection, user_id: str) -> Dict[str, Any]:
+    """
+    Fuses user_chapter_elo, activity_log, user_fsrs_states, assignment_reflections,
+    and lecture status to identify strengths, weaknesses, rusty chapters, and top struggles.
+    """
+    c = conn.cursor()
+    lecture_map = get_chapter_lecture_status(conn, user_id)
+
+    # 1. Per-chapter Elo
+    elo_map: Dict[str, float] = {}
+    try:
+        c.execute("SELECT chapter, elo_rating FROM user_chapter_elo WHERE user_id = ?", (user_id,))
+        for r in c.fetchall():
+            ch = normalize_chapter_name(str(r[0]))
+            if ch:
+                elo_map[ch] = float(r[1] or 1500.0)
+    except Exception:
+        pass
+
+    # 2. Activity log (accuracy + time ratio + question_type)
+    ch_agg: Dict[str, Dict[str, Any]] = {}
+    qtype_agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    try:
+        c.execute("""
+            SELECT a.is_correct, a.time_spent_seconds,
+                   COALESCE(q.chapter, a.chapter) AS chap,
+                   COALESCE(q.subject, a.subject) AS subj,
+                   COALESCE(q.question_type, 'SINGLE_CHOICE') AS qtype,
+                   COALESCE(q.estimated_time_seconds, 120) AS est_sec
+            FROM activity_log a
+            LEFT JOIN questions q ON a.question_id = q.id
+            WHERE a.user_id = ?
+              AND COALESCE(a.mode, '') NOT IN ('REPORT_DISMISSED_REVERSION')
+        """, (user_id,))
+        for r in c.fetchall():
+            is_corr = int(r[0] or 0)
+            t_spent = float(r[1] or 0.0)
+            chap = normalize_chapter_name(str(r[2] or "General"))
+            subj = str(r[3] or get_chapter_subject(chap) or "Physics")
+            qtype = str(r[4] or "SINGLE_CHOICE").upper()
+            est = max(30.0, float(r[5] or 120.0))
+            if not chap or chap == "General":
+                continue
+
+            d = ch_agg.setdefault(chap, {"chapter": chap, "subject": subj, "attempts": 0, "correct": 0, "time_ratios": []})
+            d["attempts"] += 1
+            d["correct"] += is_corr
+            if t_spent > 0:
+                d["time_ratios"].append(min(4.0, t_spent / est))
+
+            qt_key = (chap, qtype)
+            qd = qtype_agg.setdefault(qt_key, {"chapter": chap, "subject": subj, "question_type": qtype, "attempts": 0, "correct": 0, "slow_wrong": 0})
+            qd["attempts"] += 1
+            qd["correct"] += is_corr
+            if not is_corr and t_spent > est * 1.5:
+                qd["slow_wrong"] += 1
+    except Exception:
+        pass
+
+    # 3. FSRS states (lapses / due)
+    fsrs_map: Dict[str, Dict[str, Any]] = {}
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        c.execute("SELECT chapter, lapses, due_date, stability FROM user_fsrs_states WHERE user_id = ?", (user_id,))
+        for r in c.fetchall():
+            ch = normalize_chapter_name(str(r[0] or ""))
+            if not ch:
+                continue
+            f = fsrs_map.setdefault(ch, {"lapses": 0, "due_count": 0})
+            f["lapses"] += int(r[1] or 0)
+            if r[2] and str(r[2]) <= now_iso:
+                f["due_count"] += 1
+    except Exception:
+        pass
+
+    # 4. Assignment reflections (traps / hints / solution_needed)
+    trap_map: Dict[str, int] = {}
+    try:
+        c.execute("""
+            SELECT chapter, reflection_tag, self_rating
+            FROM assignment_reflections
+            WHERE user_id = ?
+        """, (user_id,))
+        for r in c.fetchall():
+            ch = normalize_chapter_name(str(r[0] or ""))
+            if not ch:
+                continue
+            if r[1] in ("CONCEPT_TRAP", "HINT_CONSULTED") or r[2] == "SOLUTION_NEEDED":
+                trap_map[ch] = trap_map.get(ch, 0) + 1
+    except Exception:
+        pass
+
+    all_chapters = set(lecture_map.keys()) | set(elo_map.keys()) | set(ch_agg.keys())
+    chapter_stats: List[Dict[str, Any]] = []
+    for ch in sorted(all_chapters):
+        agg = ch_agg.get(ch, {"attempts": 0, "correct": 0, "time_ratios": [], "subject": get_chapter_subject(ch) or "Physics"})
+        attempts = agg["attempts"]
+        acc = (agg["correct"] / attempts * 100.0) if attempts > 0 else 50.0
+        avg_tr = (sum(agg["time_ratios"]) / len(agg["time_ratios"])) if agg["time_ratios"] else 1.0
+        elo = elo_map.get(ch, 1500.0)
+        lapses = fsrs_map.get(ch, {}).get("lapses", 0)
+        due_cnt = fsrs_map.get(ch, {}).get("due_count", 0)
+        traps = trap_map.get(ch, 0)
+        lec_status = lecture_map.get(ch, "NOT_STARTED")
+
+        # Composite Strength Score (0-100)
+        elo_norm = max(0.0, min(100.0, (elo - 1100.0) / 8.0))
+        time_penalty = max(0.0, (avg_tr - 1.2) * 12.0)
+        trap_penalty = min(25.0, traps * 4.0 + lapses * 2.0)
+        strength_score = round(max(0.0, min(100.0, 0.50 * elo_norm + 0.50 * acc - time_penalty - trap_penalty)), 1)
+
+        if due_cnt > 0 and strength_score >= 60.0:
+            bucket = "RUSTY"
+        elif strength_score < 52.0 or (attempts >= 3 and acc < 50.0) or traps >= 3:
+            bucket = "WEAK"
+        elif strength_score >= 72.0 and attempts >= 3:
+            bucket = "STRONG"
+        else:
+            bucket = "DEVELOPING"
+
+        chapter_stats.append({
+            "chapter": ch,
+            "subject": agg.get("subject") or get_chapter_subject(ch) or "Physics",
+            "lecture_status": lec_status,
+            "elo": round(elo),
+            "attempts": attempts,
+            "accuracy": round(acc, 1),
+            "avg_time_ratio": round(avg_tr, 2),
+            "traps": traps,
+            "lapses": lapses,
+            "due_count": due_cnt,
+            "strength_score": strength_score,
+            "bucket": bucket,
+        })
+
+    # Top struggles (chapter + question_type bottlenecks)
+    top_struggles: List[Dict[str, Any]] = []
+    for (ch, qtype), qd in qtype_agg.items():
+        if qd["attempts"] < 2:
+            continue
+        q_acc = qd["correct"] / qd["attempts"] * 100.0
+        if q_acc < 60.0 or qd["slow_wrong"] > 0:
+            severity = round((100.0 - q_acc) + qd["slow_wrong"] * 15.0 + trap_map.get(ch, 0) * 8.0, 1)
+            top_struggles.append({
+                "chapter": ch,
+                "subject": qd["subject"],
+                "question_type": qtype,
+                "attempts": qd["attempts"],
+                "accuracy": round(q_acc, 1),
+                "slow_wrong": qd["slow_wrong"],
+                "traps": trap_map.get(ch, 0),
+                "severity": severity,
+            })
+    top_struggles.sort(key=lambda x: x["severity"], reverse=True)
+
+    strengths = sorted([s for s in chapter_stats if s["bucket"] == "STRONG"], key=lambda x: x["strength_score"], reverse=True)
+    weaknesses = sorted([s for s in chapter_stats if s["bucket"] == "WEAK"], key=lambda x: x["strength_score"])
+    rusty = sorted([s for s in chapter_stats if s["bucket"] == "RUSTY"], key=lambda x: x["due_count"], reverse=True)
+    ongoing = [s["chapter"] for s in chapter_stats if s["lecture_status"] == "ONGOING"]
+    finished = [s["chapter"] for s in chapter_stats if s["lecture_status"] == "FINISHED"]
+
+    return {
+        "strengths": strengths,
+        "weaknesses": weaknesses,
+        "rusty": rusty,
+        "ongoing_chapters": ongoing,
+        "finished_chapters": finished,
+        "top_struggles": top_struggles[:8],
+        "chapter_stats": chapter_stats,
+        "lecture_status_map": lecture_map,
+    }
+
+
+def generate_intelligent_dpp(
+    conn: sqlite3.Connection,
+    user_id: str,
+    batch_type: str = "DAILY",
+    force_new: bool = False,
+    count: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Generates an intelligent, personalized DPP using:
+      - 40% Weakness & Struggle Repair
+      - 30% Ongoing Lecture Reinforcement (EASY/MEDIUM)
+      - 20% Spaced Repetition (FINISHED / RUSTY chapters)
+      - 10% Peak Stretch (HARD / SUBJECTIVE from STRONG chapters)
+    """
+    from backend.app.tools.mock_selector import _dedup_key
+
+    b_type = str(batch_type or "DAILY").upper()
+    if b_type not in ("DAILY", "WEEKEND_TITAN"):
+        b_type = "DAILY"
+    target_total = count if (count and 3 <= count <= 30) else (12 if b_type == "WEEKEND_TITAN" else 10)
+
+    if not force_new:
+        existing = get_active_or_latest_assignment(conn, user_id)
+        if existing and existing.get("status") == "IN_PROGRESS" and existing.get("batch_type") == b_type:
+            return {"success": True, "assignment": existing, "reused": True}
+
+    profile = analyze_aspirant_profile(conn, user_id)
+    eligible_chapters = list(dict.fromkeys(profile["ongoing_chapters"] + profile["finished_chapters"]))
+    if not eligible_chapters:
+        eligible_chapters = _get_user_learnt_chapters(conn, user_id)
+
+    if not eligible_chapters:
+        return {
+            "success": False,
+            "error": "No ongoing or finished chapters marked yet. Mark at least 1 chapter as Ongoing or Finished to generate a DPP."
+        }
+
+    c = conn.cursor()
+    c.execute("SELECT DISTINCT question_id FROM activity_log WHERE user_id = ?", (user_id,))
+    seen_ids = {str(r[0]) for r in c.fetchall() if r[0]}
+    seen_keys: set = set()
+
+    # Expand all eligible chapter names
+    ch_candidates: Dict[str, List[str]] = {ch: expand_chapter_candidates(ch) for ch in eligible_chapters}
+    all_ch_names = sorted({n for names in ch_candidates.values() for n in names})
+    placeholders = ",".join("?" for _ in all_ch_names)
+
+    c.execute(f"""
+        SELECT id, subject, unit, chapter, question_type, text, options,
+               has_diagram, diagram_urls, correct_answer, solution_text,
+               key_formulas, common_pitfall, difficulty_tier, elo_rating,
+               target_exam, source_book, source_page, source_qnum
+        FROM questions
+        WHERE chapter IN ({placeholders})
+          AND (validation_status IS NULL OR validation_status NOT IN ('QUARANTINED', 'SUPERSEDED_BY_SUBQUESTIONS'))
+          AND text IS NOT NULL AND text != ''
+          AND id NOT LIKE 'q-cross-%'
+          AND id NOT LIKE 'test-%'
+    """, tuple(all_ch_names))
+
+    col_names = [d[0] for d in c.description]
+    pool_by_ch: Dict[str, List[dict]] = {ch: [] for ch in eligible_chapters}
+    for row in c.fetchall():
+        q = _row_to_dict(row, col_names)
+        if q["id"] in seen_ids:
+            continue
+        if q.get("has_diagram") and (not q.get("diagram_urls") or q.get("diagram_urls") == "[]"):
+            continue
+        q_ch_norm = normalize_chapter_name(str(q.get("chapter") or ""))
+        for ech in eligible_chapters:
+            if q_ch_norm == ech or q.get("chapter") in ch_candidates[ech]:
+                pool_by_ch[ech].append(q)
+                break
+
+    picked: List[dict] = []
+    reasons_map: Dict[str, str] = {}
+
+    def _pick_from(chapters_list: List[str], quota: int, label: str, allowed_tiers: Optional[set] = None, prefer_types: Optional[set] = None):
+        if quota <= 0 or not chapters_list:
+            return
+        cands = []
+        for ch in chapters_list:
+            for q in pool_by_ch.get(ch, []):
+                if q["id"] in seen_ids:
+                    continue
+                dt = str(q.get("difficulty_tier") or "MEDIUM").upper()
+                if allowed_tiers and dt not in allowed_tiers:
+                    continue
+                cands.append((ch, q))
+        random.shuffle(cands)
+        if prefer_types:
+            cands.sort(key=lambda item: 0 if str(item[1].get("question_type") or "").upper() in prefer_types else 1)
+
+        added = 0
+        for ch, q in cands:
+            if added >= quota or len(picked) >= target_total:
+                break
+            dkey = _dedup_key(q)
+            if dkey and dkey in seen_keys:
+                continue
+            seen_ids.add(q["id"])
+            if dkey:
+                seen_keys.add(dkey)
+            picked.append(q)
+            reasons_map[q["id"]] = f"{label}: {ch}"
+            added += 1
+
+    weak_chs = [w["chapter"] for w in profile["weaknesses"] if w["chapter"] in eligible_chapters]
+    struggle_types = {s["question_type"] for s in profile["top_struggles"][:3]}
+    ongoing_chs = profile["ongoing_chapters"]
+    rusty_chs = [r["chapter"] for r in profile["rusty"] if r["chapter"] in profile["finished_chapters"]]
+    if not rusty_chs:
+        rusty_chs = profile["finished_chapters"]
+    strong_chs = [s["chapter"] for s in profile["strengths"] if s["chapter"] in profile["finished_chapters"]] or profile["finished_chapters"]
+
+    q_weak = max(1, round(target_total * 0.40))
+    q_ongoing = max(1, round(target_total * 0.30)) if ongoing_chs else 0
+    q_rusty = max(1, round(target_total * 0.20)) if rusty_chs else 0
+    q_stretch = max(1, target_total - (q_weak + q_ongoing + q_rusty))
+
+    _pick_from(weak_chs, q_weak, "Weakness Repair", prefer_types=struggle_types or None)
+    _pick_from(ongoing_chs, q_ongoing, "Ongoing Lecture", allowed_tiers={"EASY", "MEDIUM"})
+    _pick_from(rusty_chs, q_rusty, "Spaced Repetition")
+    _pick_from(strong_chs, q_stretch, "Peak Stretch", allowed_tiers={"HARD"}, prefer_types={"SUBJECTIVE", "NUMERICAL", "MULTIPLE_CHOICE"})
+
+    if len(picked) < target_total:
+        _pick_from(eligible_chapters, target_total - len(picked), "Core Practice")
+
+    if not picked:
+        return {"success": False, "error": "No unseen verified questions available in your Ongoing/Finished chapters."}
+
+    asgn_id = f"dpp_{uuid.uuid4().hex[:12]}"
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    today_ist = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+    title = f"Intelligent DPP ({today_ist})" if b_type == "DAILY" else f"Weekend Titan DPP ({today_ist})"
+    q_ids = [q["id"] for q in picked]
+
+    c.execute("""
+        INSERT INTO daily_assignments (
+            id, user_id, assignment_date, batch_type, title,
+            question_ids, total_questions, completed_questions, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'IN_PROGRESS', ?)
+    """, (asgn_id, user_id, today_ist, b_type, title, json.dumps(q_ids), len(q_ids), now_iso))
+    conn.commit()
+
+    asgn = get_assignment_by_id(conn, user_id, asgn_id)
+    if asgn and isinstance(asgn.get("questions"), list):
+        for q_item in asgn["questions"]:
+            q_item["selection_reason"] = reasons_map.get(q_item.get("id"), "Targeted Practice")
+    return {"success": True, "assignment": asgn, "reused": False, "selection_reasons": reasons_map}
