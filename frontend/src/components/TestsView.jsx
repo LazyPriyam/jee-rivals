@@ -809,6 +809,28 @@ export default function TestsView({ user, onStartTest, onSelectTest, onOpenAuth 
                     {isCreator && (
                       <button
                         type="button"
+                        onClick={async () => {
+                          try {
+                            await api.scheduledTests.publishResults(test.id, !test.results_published);
+                            fetchCatalog();
+                          } catch (err) {
+                            alert(err.message || 'Failed to update result visibility');
+                          }
+                        }}
+                        title={test.results_published ? 'Hide results from students' : 'Publish results to all students'}
+                        className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer border ${
+                          test.results_published
+                            ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30'
+                            : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {test.results_published ? 'Results Public' : 'Publish Results'}
+                      </button>
+                    )}
+
+                    {isCreator && (
+                      <button
+                        type="button"
                         onClick={() => openExtendDeadline(test)}
                         title="Extend examination deadline"
                         className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 hover:text-amber-200 border border-amber-500/30 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"

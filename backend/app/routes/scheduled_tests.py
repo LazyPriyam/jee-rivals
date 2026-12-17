@@ -49,6 +49,23 @@ class ExtendDeadlineRequest(BaseModel):
     reason: Optional[str] = None
 
 
+class PublishResultsRequest(BaseModel):
+    published: bool = True
+
+
+def _ensure_results_published_column(conn):
+    """Self-heals scheduled_tests.results_published column if missing."""
+    try:
+        c = conn.cursor()
+        c.execute("PRAGMA table_info(scheduled_tests)")
+        cols = {r[1] if isinstance(r, (list, tuple)) else r["name"] for r in c.fetchall()}
+        if "results_published" not in cols:
+            c.execute("ALTER TABLE scheduled_tests ADD COLUMN results_published INTEGER DEFAULT 0")
+            conn.commit()
+    except Exception:
+        pass
+
+
 def _parse_iso(iso_str: str) -> Optional[datetime.datetime]:
     """Parses ISO string to UTC datetime."""
     try:
@@ -65,6 +82,7 @@ def _parse_iso(iso_str: str) -> Optional[datetime.datetime]:
 def get_aspirants_roster(user: dict = Depends(get_current_user)):
     """Returns list of registered aspirants for target assignment."""
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
     c.execute(f"""
         SELECT id, username, avatar_id, current_division, overall_elo, title
@@ -107,6 +125,7 @@ def create_scheduled_test(
         raise HTTPException(status_code=400, detail="Deadline must be strictly after the scheduled start time.")
 
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
 
     # Strict Standardized Difficulty: strictly calibrated to authentic NTA / IIT standards
@@ -265,6 +284,7 @@ def get_scheduled_tests_catalog(user: Optional[dict] = Depends(get_optional_user
     - All (complete chronological listing)
     """
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
 
     c.execute("""
@@ -422,7 +442,8 @@ def get_scheduled_tests_catalog(user: Optional[dict] = Depends(get_optional_user
             "on_time_count": p_stats["on_time"],
             "late_count": p_stats["late"],
             "created_at": t["created_at"],
-            "created_by_user_id": t["created_by_user_id"]
+            "created_by_user_id": t["created_by_user_id"],
+            "results_published": bool(t.get("results_published")),
         }
 
         if is_completed:
@@ -468,6 +489,7 @@ def start_scheduled_test(
     Enforces that start_time has arrived. Automatically assigns candidate to the room.
     """
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
 
     c.execute("""
@@ -585,6 +607,7 @@ def get_scheduled_test_paper(
     Used for offline practice and printable PDF export when CBT mode is finished or expired.
     """
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
 
     c.execute("""
@@ -727,6 +750,7 @@ def get_scheduled_test_leaderboard(
     2. Late Standings (Submissions completed after deadline)
     """
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
 
     c.execute("""
@@ -814,6 +838,32 @@ def get_scheduled_test_leaderboard(
 
     now_dt = datetime.datetime.now(datetime.timezone.utc)
     deadline_dt = _parse_iso(t["deadline_time"])
+    results_published = bool(t.get("results_published"))
+    is_creator = bool(user and (str(user.get("id")) == str(t.get("created_by_user_id")) or user.get("is_admin")))
+
+    if not results_published and not is_creator:
+        return {
+            "test": {
+                "id": t["id"],
+                "title": t["title"],
+                "room_code": t["room_code"],
+                "exam_type": t["exam_type"],
+                "total_questions": t["total_questions"],
+                "total_marks": t["total_marks"],
+                "scheduled_start_time": t["scheduled_start_time"],
+                "deadline_time": t["deadline_time"],
+                "is_past_deadline": (now_dt > deadline_dt),
+                "created_by_user_id": t.get("created_by_user_id"),
+                "results_published": False,
+            },
+            "results_published": False,
+            "is_creator": False,
+            "message": "Results are private until released by the exam scheduler.",
+            "official_standings": [],
+            "late_standings": [],
+            "total_official": 0,
+            "total_late": 0,
+        }
 
     return {
         "test": {
@@ -826,13 +876,46 @@ def get_scheduled_test_leaderboard(
             "scheduled_start_time": t["scheduled_start_time"],
             "deadline_time": t["deadline_time"],
             "is_past_deadline": (now_dt > deadline_dt),
-            "created_by_user_id": t.get("created_by_user_id")
+            "created_by_user_id": t.get("created_by_user_id"),
+            "results_published": results_published,
         },
+        "results_published": results_published,
+        "is_creator": is_creator,
         "official_standings": official_list,
         "late_standings": late_list,
         "total_official": len(official_list),
         "total_late": len(late_list)
     }
+
+
+@router.post("/{test_id}/publish-results")
+@router.patch("/{test_id}/publish-results")
+def publish_scheduled_test_results(
+    test_id: str,
+    req: PublishResultsRequest,
+    user: dict = Depends(get_current_user)
+):
+    """Allows the exam scheduler (creator) or admin to publish or hide results."""
+    conn = get_connection()
+    _ensure_results_published_column(conn)
+    c = conn.cursor()
+    c.execute("SELECT id, created_by_user_id FROM scheduled_tests WHERE id = ? AND status != 'DELETED'", (test_id,))
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Scheduled test not found.")
+
+    creator_id = row["created_by_user_id"] if hasattr(row, "keys") else row[1]
+    is_creator = str(creator_id) == str(user.get("id")) or bool(user.get("is_admin"))
+    if not is_creator:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Only the exam scheduler can publish or hide results.")
+
+    val = 1 if req.published else 0
+    c.execute("UPDATE scheduled_tests SET results_published = ? WHERE id = ?", (val, test_id))
+    conn.commit()
+    conn.close()
+    return {"success": True, "test_id": test_id, "results_published": bool(val)}
 
 
 @router.delete("/{test_id}")
@@ -848,6 +931,7 @@ def delete_or_unschedule_test(
        Removes the test for this account (hiding it from their tests catalog and wiping any participant history).
     """
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
 
     c.execute("SELECT * FROM scheduled_tests WHERE id = ?", (test_id,))
@@ -919,6 +1003,7 @@ def extend_scheduled_test_deadline(
     - Broadcasts an in-app notification to all enrolled candidates informing them of the extension.
     """
     conn = get_connection()
+    _ensure_results_published_column(conn)
     c = conn.cursor()
 
     c.execute("SELECT * FROM scheduled_tests WHERE id = ? AND status != 'DELETED'", (test_id,))

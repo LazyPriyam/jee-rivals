@@ -830,6 +830,11 @@ export const api = {
       request(`/api/scheduled-tests/${testId}/start`, {
         method: 'POST',
       }),
+    publishResults: (testId, published) =>
+      request(`/api/scheduled-tests/${testId}/publish-results`, {
+        method: 'POST',
+        body: JSON.stringify({ published }),
+      }),
     getLeaderboard: (testId) =>
       request(`/api/scheduled-tests/${testId}/leaderboard`),
     getPaper: (testId) =>
