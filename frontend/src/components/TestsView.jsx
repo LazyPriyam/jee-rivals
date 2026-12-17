@@ -797,13 +797,15 @@ export default function TestsView({ user, onStartTest, onSelectTest, onOpenAuth 
                 {/* Bottom Actions */}
                 <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => openLeaderboard(test.id)}
-                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Trophy className="w-3.5 h-3.5 text-amber-400" />
-                      Standings ({test.participants_count})
-                    </button>
+                    {(isCreator || test.results_published) && (
+                      <button
+                        onClick={() => openLeaderboard(test.id)}
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                        Standings ({test.participants_count})
+                      </button>
+                    )}
 
                     {/* Unschedule (Creator before release) or Delete / Remove (Account) */}
                     {isCreator && (
