@@ -2580,6 +2580,25 @@ def get_room_results(code: str, user: Optional[dict] = Depends(get_optional_user
             except Exception as p_err:
                 logger.warning(f"[ROOM_RESULTS] Error formatting participant {p.get('user_id')}: {p_err}")
 
+        # Privacy gate for scheduled tests: hide other participants' results until published by the exam scheduler
+        if room.get("is_scheduled") or room.get("scheduled_test_id"):
+            try:
+                st_id = room.get("scheduled_test_id")
+                c.execute(
+                    "SELECT results_published, created_by_user_id FROM scheduled_tests WHERE id = ? OR room_id = ?",
+                    (st_id, room_id),
+                )
+                st_row = c.fetchone()
+                if st_row:
+                    res_pub = bool(st_row["results_published"] if hasattr(st_row, "keys") else st_row[0])
+                    st_creator = st_row["created_by_user_id"] if hasattr(st_row, "keys") else st_row[1]
+                    is_sched_creator = bool(user and (str(user.get("id")) == str(st_creator) or user.get("is_admin")))
+                    if not res_pub and not is_sched_creator:
+                        uid_str = str(user.get("id")) if user else ""
+                        participants_summary = [p for p in participants_summary if str(p.get("user_id")) == uid_str]
+            except Exception as priv_err:
+                logger.warning(f"[ROOM_RESULTS] Scheduled privacy check notice: {priv_err}")
+
         # Compute Elo & Rating Dynamics for the examination
         elo_analytics = None
         try:
