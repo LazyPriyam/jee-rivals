@@ -2796,23 +2796,20 @@ def start_daily_weakness_test(user: dict = Depends(get_current_user)):
     today_ist = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
     preset_title = f"Daily 1-Hr Weakness Test ({today_ist})"
 
-    # Resume today's active 1-hr weakness test if already started and unfinished
+    # Check if today's 1-hr weakness test already exists for LazyPriyam
     c.execute("""
-        SELECT r.code
-        FROM rooms r
-        JOIN room_participants rp ON r.id = rp.room_id
-        WHERE rp.user_id = ?
-          AND r.preset_name = ?
-          AND rp.is_finished = 0
-          AND r.status != 'DELETED'
-        ORDER BY r.created_at DESC
+        SELECT id, room_id
+        FROM scheduled_tests
+        WHERE created_by_user_id = ?
+          AND title = ?
+          AND status != 'DELETED'
         LIMIT 1
     """, (uid, preset_title))
     existing = c.fetchone()
     if existing:
-        ex_code = existing["code"] if hasattr(existing, "keys") else existing[0]
+        ex_tid = existing["id"] if hasattr(existing, "keys") else existing[0]
         conn.close()
-        return {"success": True, "resumed": True, "room_code": ex_code, "room": get_room_state(ex_code, user=user)}
+        return {"success": True, "already_exists": True, "test_id": ex_tid, "title": preset_title}
 
     profile = analyze_aspirant_profile(conn, uid)
     eligible_chapters = list(dict.fromkeys(profile["ongoing_chapters"] + profile["finished_chapters"]))
@@ -2911,8 +2908,13 @@ def start_daily_weakness_test(user: dict = Depends(get_current_user)):
     chaps = sorted({q.get("chapter") or "General" for q in picked})
 
     room_id = str(uuid.uuid4())
+    test_id = str(uuid.uuid4())
     room_code = generate_room_code()
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_iso = now_dt.isoformat()
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = now_dt.astimezone(ist_tz)
+    eod_ist = now_ist.replace(hour=23, minute=59, second=59, microsecond=0).astimezone(datetime.timezone.utc)
 
     c.execute("""
         INSERT INTO rooms (
@@ -2926,21 +2928,37 @@ def start_daily_weakness_test(user: dict = Depends(get_current_user)):
             ?, ?, 60, 'TOTAL',
             'IN_PROGRESS', ?, ?, ?, 'MAIN',
             0, NULL, 0, -1.0, 4.0,
-            0, NULL, ?
+            1, ?, ?
         )
     """, (
         room_id, room_code, uid, preset_title,
         ", ".join(subjs), ", ".join(chaps),
         json.dumps(q_ids), len(q_ids),
-        now_iso, json.dumps(subjs), json.dumps(chaps), now_iso
+        now_iso, json.dumps(subjs), json.dumps(chaps), test_id, now_iso
     ))
 
     c.execute("""
-        INSERT INTO room_participants (room_id, user_id, score, marks, answers, is_finished, question_started_at)
-        VALUES (?, ?, 0, 0.0, '{}', 0, ?)
-    """, (room_id, uid, now_iso))
+        INSERT INTO scheduled_tests (
+            id, room_id, title, description, exam_type, difficulty,
+            duration_minutes, total_questions, total_marks, question_ids,
+            subjects, chapters, scheduled_start_time, deadline_time,
+            assigned_user_ids, created_by_user_id, status, created_at
+        ) VALUES (
+            ?, ?, ?, ?, 'MAIN', 'BALANCED',
+            60, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, 'ACTIVE', ?
+        )
+    """, (
+        test_id, room_id, preset_title,
+        "Adaptive 1-Hour Daily Weakness Test based on your learnt syllabus and weak areas.",
+        len(q_ids), len(q_ids) * 4, json.dumps(q_ids),
+        json.dumps(subjs), json.dumps(chaps),
+        now_iso, eod_ist.isoformat(),
+        json.dumps([uid]), uid, now_iso
+    ))
 
     conn.commit()
     conn.close()
 
-    return {"success": True, "resumed": False, "room_code": room_code, "room": get_room_state(room_code, user=user)}
+    return {"success": True, "already_exists": False, "test_id": test_id, "room_code": room_code, "title": preset_title}

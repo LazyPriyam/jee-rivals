@@ -568,11 +568,11 @@ export default function TestsView({ user, onStartTest, onSelectTest, onOpenAuth 
               onClick={async () => {
                 try {
                   const res = await api.rooms.startDailyWeaknessTest();
-                  if (res && onStartTest) {
-                    onStartTest(res.room || res.room_code);
+                  if (res && res.success) {
+                    await fetchCatalog();
                   }
                 } catch (err) {
-                  alert(err.message || 'Failed to start 1-Hr Daily Weakness Test.');
+                  alert(err.message || 'Failed to generate 1-Hr Daily Weakness Test.');
                 }
               }}
               className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs flex items-center gap-2 shadow-lg shadow-emerald-600/30 hover:scale-105 active:scale-95 transition cursor-pointer"
