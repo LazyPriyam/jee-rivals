@@ -32,7 +32,8 @@ import {
   Hourglass,
   BookOpen,
   Trash2,
-  CalendarPlus
+  CalendarPlus,
+  Zap
 } from 'lucide-react';
 
 const CANONICAL_SUBJECTS = ['Physics', 'Chemistry', 'Mathematics'];
