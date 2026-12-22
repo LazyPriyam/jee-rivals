@@ -2777,8 +2777,10 @@ def start_daily_weakness_test(user: dict = Depends(get_current_user)):
     """
     Creates (or resumes today's in-progress) 1-Hour (60m, 25 Qs) Adaptive Mock Test
     based on the user's learnt/ongoing syllabus and automatically targeting their
-    weaknesses & top struggles.
+    weaknesses & top struggles. Exclusively for LazyPriyam.
     """
+    if str(user.get("username") or "").strip().lower() != "lazypriyam":
+        raise HTTPException(status_code=404, detail="Not Found")
     import random
     from backend.app.tools.assignment_engine import (
         analyze_aspirant_profile,
