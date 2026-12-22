@@ -467,6 +467,8 @@ export const api = {
 
   rooms: {
     getOpen: () => request("/api/rooms/public/open"),
+    startDailyWeaknessTest: () =>
+      request("/api/rooms/daily-weakness-test", { method: "POST" }),
     create: (data) =>
       request("/api/rooms/create", {
         method: "POST",

@@ -2770,3 +2770,175 @@ def get_room_results(code: str, user: Optional[dict] = Depends(get_optional_user
                 conn.close()
             except Exception:
                 pass
+
+
+@router.post("/daily-weakness-test")
+def start_daily_weakness_test(user: dict = Depends(get_current_user)):
+    """
+    Creates (or resumes today's in-progress) 1-Hour (60m, 25 Qs) Adaptive Mock Test
+    based on the user's learnt/ongoing syllabus and automatically targeting their
+    weaknesses & top struggles.
+    """
+    import random
+    from backend.app.tools.assignment_engine import (
+        analyze_aspirant_profile,
+        expand_chapter_candidates,
+        _get_user_learnt_chapters,
+    )
+    from backend.app.tools.mock_selector import _dedup_key, is_exam_match
+    from backend.app.tools.jee_syllabus import normalize_chapter_name
+
+    conn = get_connection()
+    c = conn.cursor()
+    uid = str(user["id"])
+    today_ist = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+    preset_title = f"Daily 1-Hr Weakness Test ({today_ist})"
+
+    # Resume today's active 1-hr weakness test if already started and unfinished
+    c.execute("""
+        SELECT r.code
+        FROM rooms r
+        JOIN room_participants rp ON r.id = rp.room_id
+        WHERE rp.user_id = ?
+          AND r.preset_name = ?
+          AND rp.is_finished = 0
+          AND r.status != 'DELETED'
+        ORDER BY r.created_at DESC
+        LIMIT 1
+    """, (uid, preset_title))
+    existing = c.fetchone()
+    if existing:
+        ex_code = existing["code"] if hasattr(existing, "keys") else existing[0]
+        conn.close()
+        return {"success": True, "resumed": True, "room_code": ex_code, "room": get_room_state(ex_code)}
+
+    profile = analyze_aspirant_profile(conn, uid)
+    eligible_chapters = list(dict.fromkeys(profile["ongoing_chapters"] + profile["finished_chapters"]))
+    if not eligible_chapters:
+        eligible_chapters = _get_user_learnt_chapters(conn, uid)
+
+    if not eligible_chapters:
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail="No learnt or ongoing chapters found. Mark at least 1 chapter in Skill Tree or Daily Assignments first."
+        )
+
+    c.execute("SELECT DISTINCT question_id FROM activity_log WHERE user_id = ?", (uid,))
+    seen_ids = {str(r[0]) for r in c.fetchall() if r[0]}
+    seen_keys = set()
+
+    ch_candidates = {ch: expand_chapter_candidates(ch) for ch in eligible_chapters}
+    all_ch_names = sorted({n for names in ch_candidates.values() for n in names})
+    placeholders = ",".join("?" for _ in all_ch_names)
+
+    c.execute(f"""
+        SELECT id, subject, chapter, question_type, text, options, has_diagram, diagram_urls, difficulty_tier, target_exam
+        FROM questions
+        WHERE chapter IN ({placeholders})
+          AND validation_status = 'VALIDATED'
+          AND text IS NOT NULL AND text != ''
+          AND question_type IN ('SINGLE_CHOICE', 'NUMERICAL')
+          AND id NOT LIKE 'q-cross-%'
+          AND id NOT LIKE 'test-%'
+    """, tuple(all_ch_names))
+
+    pool_by_ch = {ch: [] for ch in eligible_chapters}
+    for r in c.fetchall():
+        q = dict(r) if hasattr(r, "keys") else {
+            "id": r[0], "subject": r[1], "chapter": r[2], "question_type": r[3],
+            "text": r[4], "options": r[5], "has_diagram": r[6], "diagram_urls": r[7],
+            "difficulty_tier": r[8], "target_exam": r[9]
+        }
+        if q["id"] in seen_ids:
+            continue
+        if not is_exam_match(q.get("target_exam"), "MAIN"):
+            continue
+        if q.get("has_diagram") and (not q.get("diagram_urls") or q.get("diagram_urls") == "[]"):
+            continue
+        q_ch_norm = normalize_chapter_name(str(q.get("chapter") or ""))
+        for ech in eligible_chapters:
+            if q_ch_norm == ech or q.get("chapter") in ch_candidates[ech]:
+                pool_by_ch[ech].append(q)
+                break
+
+    target_total = 25
+    picked = []
+
+    def _pick(chapters_list, quota, prefer_types=None):
+        if quota <= 0 or not chapters_list:
+            return
+        cands = []
+        for ch in chapters_list:
+            for q in pool_by_ch.get(ch, []):
+                if q["id"] not in seen_ids:
+                    cands.append(q)
+        random.shuffle(cands)
+        if prefer_types:
+            cands.sort(key=lambda x: 0 if str(x.get("question_type") or "").upper() in prefer_types else 1)
+        added = 0
+        for q in cands:
+            if added >= quota or len(picked) >= target_total:
+                break
+            dkey = _dedup_key(q)
+            if dkey and dkey in seen_keys:
+                continue
+            seen_ids.add(q["id"])
+            if dkey:
+                seen_keys.add(dkey)
+            picked.append(q)
+            added += 1
+
+    weak_chs = [w["chapter"] for w in profile["weaknesses"] if w["chapter"] in eligible_chapters]
+    struggle_types = {s["question_type"] for s in profile["top_struggles"][:3]}
+    rusty_chs = [r["chapter"] for r in profile["rusty"] if r["chapter"] in eligible_chapters] or profile["finished_chapters"]
+    ongoing_chs = profile["ongoing_chapters"]
+
+    _pick(weak_chs, 15, prefer_types=struggle_types or None)
+    _pick(rusty_chs, 6)
+    _pick(ongoing_chs, 4)
+    if len(picked) < target_total:
+        _pick(eligible_chapters, target_total - len(picked))
+
+    if not picked:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Insufficient unseen questions in your learnt chapters.")
+
+    q_ids = [q["id"] for q in picked]
+    subjs = sorted({q.get("subject") or "Physics" for q in picked})
+    chaps = sorted({q.get("chapter") or "General" for q in picked})
+
+    room_id = str(uuid.uuid4())
+    room_code = generate_room_code()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    c.execute("""
+        INSERT INTO rooms (
+            id, code, host_id, mode, preset_name, subject, chapter, difficulty_tier,
+            question_ids, total_questions, total_duration_minutes, timing_type,
+            status, created_at, subjects, chapters, target_exam,
+            is_public, passcode, speed_bonus_enabled, negative_marking, base_correct_score,
+            is_scheduled, scheduled_test_id, started_at
+        ) VALUES (
+            ?, ?, ?, 'MOCK_TEST', ?, ?, ?, 'BALANCED',
+            ?, ?, 60, 'TOTAL',
+            'IN_PROGRESS', ?, ?, ?, 'MAIN',
+            0, NULL, 0, -1.0, 4.0,
+            0, NULL, ?
+        )
+    """, (
+        room_id, room_code, uid, preset_title,
+        ", ".join(subjs), ", ".join(chaps),
+        json.dumps(q_ids), len(q_ids),
+        now_iso, json.dumps(subjs), json.dumps(chaps), now_iso
+    ))
+
+    c.execute("""
+        INSERT INTO room_participants (room_id, user_id, score, marks, answers, is_finished, question_started_at)
+        VALUES (?, ?, 0, 0.0, '{}', 0, ?)
+    """, (room_id, uid, now_iso))
+
+    conn.commit()
+    conn.close()
+
+    return {"success": True, "resumed": False, "room_code": room_code, "room": get_room_state(room_code)}
