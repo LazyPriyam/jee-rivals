@@ -2812,7 +2812,7 @@ def start_daily_weakness_test(user: dict = Depends(get_current_user)):
     if existing:
         ex_code = existing["code"] if hasattr(existing, "keys") else existing[0]
         conn.close()
-        return {"success": True, "resumed": True, "room_code": ex_code, "room": get_room_state(ex_code)}
+        return {"success": True, "resumed": True, "room_code": ex_code, "room": get_room_state(ex_code, user=user)}
 
     profile = analyze_aspirant_profile(conn, uid)
     eligible_chapters = list(dict.fromkeys(profile["ongoing_chapters"] + profile["finished_chapters"]))
@@ -2943,4 +2943,4 @@ def start_daily_weakness_test(user: dict = Depends(get_current_user)):
     conn.commit()
     conn.close()
 
-    return {"success": True, "resumed": False, "room_code": room_code, "room": get_room_state(room_code)}
+    return {"success": True, "resumed": False, "room_code": room_code, "room": get_room_state(room_code, user=user)}
