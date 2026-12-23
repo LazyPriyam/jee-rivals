@@ -313,7 +313,9 @@ export default function SphereGridSkillTree({
     }
   }, [effectiveUser?.id, storageLearntKey, JSON.stringify(effectiveUser?.learnt_chapters || [])]);
 
-  // Persist learnt chapters to backend and localStorage
+  const saveSeqRef = useRef(0);
+
+  // Persist learnt chapters to backend and localStorage (latest-wins, race-safe)
   const saveLearntChapters = async (newSet) => {
     if (!isOwnProfile) return;
     const arr = Array.from(newSet);
@@ -324,10 +326,20 @@ export default function SphereGridSkillTree({
     }
 
     if (currentUser) {
+      const seq = ++saveSeqRef.current;
       isSavingRef.current = true;
       setSavingLearnt(true);
       try {
-        const updated = await api.auth.updateLearntChapters(arr);
+        let updated;
+        try {
+          updated = await api.auth.updateLearntChapters(arr);
+        } catch (firstErr) {
+          // Retry once on transient network/cold-start hiccup
+          await new Promise((r) => setTimeout(r, 600));
+          if (seq !== saveSeqRef.current) return;
+          updated = await api.auth.updateLearntChapters(arr);
+        }
+        if (seq !== saveSeqRef.current) return;
         const resolvedUser = updated || { ...currentUser, learnt_chapters: arr };
         if (storageLearntKey) {
           try {
@@ -338,10 +350,15 @@ export default function SphereGridSkillTree({
           detail: resolvedUser
         }));
       } catch (err) {
-        console.error('Failed to update learnt chapters:', err);
+        if (seq === saveSeqRef.current) {
+          console.error('Failed to update learnt chapters:', err);
+          alert('Could not save learnt chapter. Please check your connection and try again.');
+        }
       } finally {
-        isSavingRef.current = false;
-        setSavingLearnt(false);
+        if (seq === saveSeqRef.current) {
+          isSavingRef.current = false;
+          setSavingLearnt(false);
+        }
       }
     }
   };
